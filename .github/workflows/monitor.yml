@@ -1,0 +1,40 @@
+name: DMIT 活动巡查
+
+on:
+  schedule:
+    # GitHub 定时为 UTC；每 5 分钟触发一次，用高频抵消其调度延迟
+    - cron: '*/5 * * * *'
+  workflow_dispatch:  # 允许手动点击运行，方便测试
+
+# 同一时刻只允许一个巡查，避免并发写乱 state
+concurrency:
+  group: dmit-monitor
+  cancel-in-progress: false
+
+jobs:
+  monitor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v4
+
+      # key 带 run_id 保证每次都是新key可写；restore-keys 用前缀恢复上一次的状态
+      - name: 恢复巡查状态缓存
+        uses: actions/cache@v4
+        with:
+          path: |
+            state.json
+            monitor.log
+          key: dmit-monitor-state-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            dmit-monitor-state-
+
+      - name: 运行巡查脚本（用系统自带 Python，仅标准库）
+        env:
+          SMTP_HOST: ${{ secrets.SMTP_HOST }}
+          SMTP_PORT: ${{ secrets.SMTP_PORT }}
+          SENDER: ${{ secrets.SENDER }}
+          RECEIVER: ${{ secrets.RECEIVER }}
+          AUTHCODE: ${{ secrets.AUTHCODE }}
+        run: python3 monitor.py
