@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """DMIT 活动巡查（GitHub Actions 版）：只在发现新活动时发邮件，并附上套餐购买链接。
-官网 dmit.io 启用了 Cloudflare 人机验证，改用 Playwright 无头浏览器抓取；
+官网 dmit.io 启用了 Cloudflare 人机验证，改用 Playwright 浏览器抓取；
 公告站 dmit.news 仍用标准库轻量抓取。"""
 import os, json, re, html, smtplib, ssl, urllib.request
 from datetime import datetime, timedelta, timezone
@@ -12,6 +12,9 @@ from playwright.sync_api import sync_playwright
 BASE = os.path.dirname(os.path.abspath(__file__))
 STATE_PATH = os.path.join(BASE, "state.json")
 LOG_PATH = os.path.join(BASE, "monitor.log")
+
+# CI 上用 xvfb 有头模式（HEADLESS=0），本地默认无头
+HEADLESS = os.environ.get("HEADLESS", "1") != "0"
 
 CST = timezone(timedelta(hours=8))
 def now_str():
@@ -27,7 +30,6 @@ def log(msg):
         pass
 
 def load_cfg():
-    """优先从环境变量读取（GitHub Secrets），否则回退本地 config.json。"""
     env = os.environ
     cfg = {
         "smtp_host": env.get("SMTP_HOST", "smtp.qq.com"),
@@ -70,20 +72,59 @@ def fetch(url, timeout=25):
 # ---- Playwright 抓取（绕过 Cloudflare 人机验证） ----
 BROWSER_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
               "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
-STEALTH_JS = "Object.defineProperty(navigator,'webdriver',{get:()=>undefined});"
+# 完整的反自动化指纹伪装
+STEALTH_JS = """
+Object.defineProperty(navigator,'webdriver',{get:()=>undefined});
+Object.defineProperty(navigator,'plugins',{get:()=>[1,2,3,4,5]});
+Object.defineProperty(navigator,'languages',{get:()=>['en-US','en']});
+window.chrome={runtime:{}};
+Object.defineProperty(navigator,'hardwareConcurrency',{get:()=>8});
+Object.defineProperty(navigator,'deviceMemory',{get:()=>8});
+const origQuery=window.navigator.permissions.query;
+window.navigator.permissions.query=(p)=>p.name==='notifications'?Promise.resolve({state:'denied'}):origQuery(p);
+"""
 
-def fetch_browser(ctx, url, timeout=45000):
-    """用共享 context 打开页面，等待 Cloudflare 挑战自动通过后返回 HTML。"""
+def is_challenge(page, html=None):
+    title = (page.title() or "").lower()
+    if "just a moment" in title or "challenge" in title:
+        return True
+    if html is not None and "Just a moment" in html[:3000]:
+        return True
+    return False
+
+def try_click_turnstile(page):
+    """尝试点击 Cloudflare Turnstile 复选框（若存在）。"""
+    try:
+        for frame in page.frames:
+            if "challenges.cloudflare.com" in (frame.url or ""):
+                for sel in ["input[type=checkbox]", ".ctp-checkbox-container", "#challenge-stage", "label"]:
+                    try:
+                        el = frame.locator(sel).first
+                        if el.count() > 0:
+                            el.click(timeout=3000)
+                            log("已尝试点击 Turnstile 复选框")
+                            return True
+                    except Exception:
+                        pass
+    except Exception:
+        pass
+    return False
+
+def fetch_browser(ctx, url, timeout=60000):
+    """用共享 context 打开页面，等待 Cloudflare 挑战通过（含点击验证框）。"""
     page = ctx.new_page()
     try:
         page.goto(url, wait_until="domcontentloaded", timeout=timeout)
-        # Cloudflare 挑战页标题通常是 "Just a moment..."，最多等 25 秒
-        for _ in range(25):
-            title = (page.title() or "").lower()
-            if "just a moment" not in title and "challenge" not in title:
-                break
+        for i in range(45):  # 最多 45 秒
+            if not is_challenge(page):
+                return page.content()
+            if i % 5 == 0 and i > 0:
+                try_click_turnstile(page)
             page.wait_for_timeout(1000)
-        return page.content()
+        h = page.content()
+        if is_challenge(page, h):
+            raise RuntimeError("Cloudflare 挑战未通过（仍是验证页）")
+        return h
     finally:
         page.close()
 
@@ -105,8 +146,6 @@ PROMO_KW = re.compile(
 
 def get_home_events(ctx):
     h = fetch_browser(ctx, "https://www.dmit.io/")
-    if "Just a moment" in h[:3000]:
-        raise RuntimeError("Cloudflare 挑战未通过（首页仍是验证页）")
     links = re.findall(r'href="([^"]*?/pages/[^"]*)"', h)
     events, seen = [], set()
     for href in links:
@@ -211,7 +250,6 @@ def build_mail(new_events, ctx):
 def run(ctx):
     events = collect_events(ctx)
     state = load_state()
-
     if state is None:
         log(f"缓存无状态，当前 {len(events)} 个活动按新活动处理")
         if events:
@@ -221,15 +259,12 @@ def run(ctx):
             log("当前无活动，不发送")
         save_state({"seen": [e["id"] for e in events], "last_check": now_str()})
         return
-
     old = set(state.get("seen", []))
     new = [e for e in events if e["id"] not in old]
     save_state({"seen": list(old | {e["id"] for e in events}), "last_check": now_str()})
-
     if not new:
         log("没有新活动，静默")
         return
-
     log(f"发现 {len(new)} 个新活动，开始提取套餐链接")
     send_mail(f"【DMIT抢购提醒】发现 {len(new)} 个新活动 {now_str()}", build_mail(new, ctx))
     log(f"活动提醒邮件已发送：{len(new)} 个新活动")
@@ -238,8 +273,9 @@ def main():
     log("=== DMIT 活动巡查开始 ===")
     with sync_playwright() as p:
         browser = p.chromium.launch(
-            headless=True,
-            args=["--disable-blink-features=AutomationControlled"],
+            headless=HEADLESS,
+            args=["--disable-blink-features=AutomationControlled",
+                  "--disable-dev-shm-usage"],
         )
         ctx = browser.new_context(user_agent=BROWSER_UA, locale="en-US",
                                   viewport={"width": 1366, "height": 900})
