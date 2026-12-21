@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""DMIT 活动巡查（GitHub Actions 版）：只在发现新活动时发邮件，并附上套餐购买链接。"""
+"""DMIT 活动巡查（GitHub Actions 版）：只在发现新活动时发邮件，并附上套餐购买链接。
+官网 dmit.io 启用了 Cloudflare 人机验证，改用 Playwright 无头浏览器抓取；
+公告站 dmit.news 仍用标准库轻量抓取。"""
 import os, json, re, html, smtplib, ssl, urllib.request
 from datetime import datetime, timedelta, timezone
 from email.mime.text import MIMEText
 from email.header import Header
+from playwright.sync_api import sync_playwright
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 STATE_PATH = os.path.join(BASE, "state.json")
@@ -64,6 +67,26 @@ def fetch(url, timeout=25):
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return r.read().decode("utf-8", "ignore")
 
+# ---- Playwright 抓取（绕过 Cloudflare 人机验证） ----
+BROWSER_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+              "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+STEALTH_JS = "Object.defineProperty(navigator,'webdriver',{get:()=>undefined});"
+
+def fetch_browser(ctx, url, timeout=45000):
+    """用共享 context 打开页面，等待 Cloudflare 挑战自动通过后返回 HTML。"""
+    page = ctx.new_page()
+    try:
+        page.goto(url, wait_until="domcontentloaded", timeout=timeout)
+        # Cloudflare 挑战页标题通常是 "Just a moment..."，最多等 25 秒
+        for _ in range(25):
+            title = (page.title() or "").lower()
+            if "just a moment" not in title and "challenge" not in title:
+                break
+            page.wait_for_timeout(1000)
+        return page.content()
+    finally:
+        page.close()
+
 FIXED_PAGES = {
     "cloud-instance", "baremetal-instance", "ip-transit", "colocation",
     "tos", "about-us", "contact", "network", "locations", "pricing",
@@ -80,8 +103,10 @@ PROMO_KW = re.compile(
     r"anniversary|flash sale|clearance|促销|优惠|活动|折扣|返现|赠送|秒杀|上新|新年|圣诞|双十一|限时)", re.I
 )
 
-def get_home_events():
-    h = fetch("https://www.dmit.io/", timeout=20)
+def get_home_events(ctx):
+    h = fetch_browser(ctx, "https://www.dmit.io/")
+    if "Just a moment" in h[:3000]:
+        raise RuntimeError("Cloudflare 挑战未通过（首页仍是验证页）")
     links = re.findall(r'href="([^"]*?/pages/[^"]*)"', h)
     events, seen = [], set()
     for href in links:
@@ -111,9 +136,10 @@ def get_news_events():
                            "url": "https://dmit.news" + href, "kind": "官方活动公告"})
     return events
 
-def collect_events():
+def collect_events(ctx):
     all_ev = []
-    for name, fn in [("官网活动页", get_home_events), ("官方公告站", get_news_events)]:
+    tasks = [("官网活动页", lambda: get_home_events(ctx)), ("官方公告站", get_news_events)]
+    for name, fn in tasks:
         try:
             got = fn()
             log(f"源[{name}] 发现 {len(got)} 个活动")
@@ -127,10 +153,10 @@ def collect_events():
             uniq.append(ev)
     return uniq
 
-def extract_plans(event_url):
+def extract_plans(event_url, ctx):
     plans, seen = [], set()
     try:
-        h = fetch(event_url, timeout=25)
+        h = fetch_browser(ctx, event_url)
     except Exception as e:
         log(f"活动页抓取失败: {type(e).__name__}: {e}")
         return plans
@@ -162,13 +188,13 @@ def send_mail(subject, body):
         s.login(cfg["sender"], cfg["authcode"])
         s.sendmail(cfg["sender"], [cfg["receiver"]], msg.as_string())
 
-def build_mail(new_events):
+def build_mail(new_events, ctx):
     lines = [f"DMIT 有新活动！发现 {len(new_events)} 个，附套餐购买链接：",
              f"检查时间：{now_str()}", ""]
     for ev in new_events:
         lines.append(f"=== {ev['name']} ===")
         lines.append(f"活动页：{ev['url']}")
-        plans = extract_plans(ev["url"])
+        plans = extract_plans(ev["url"], ctx)
         if plans:
             lines.append(f"套餐（{len(plans)} 个，直接点链接抢）：")
             for p in plans:
@@ -182,16 +208,14 @@ def build_mail(new_events):
         lines.append("")
     return "\n".join(lines)
 
-def main():
-    log("=== DMIT 活动巡查开始 ===")
-    events = collect_events()
+def run(ctx):
+    events = collect_events(ctx)
     state = load_state()
 
     if state is None:
-        # 无状态：把当前所有活动都当作新活动发送（宁可重复，不漏报）
         log(f"缓存无状态，当前 {len(events)} 个活动按新活动处理")
         if events:
-            send_mail(f"【DMIT抢购提醒】发现 {len(events)} 个活动 {now_str()}", build_mail(events))
+            send_mail(f"【DMIT抢购提醒】发现 {len(events)} 个活动 {now_str()}", build_mail(events, ctx))
             log("活动提醒邮件已发送")
         else:
             log("当前无活动，不发送")
@@ -207,8 +231,23 @@ def main():
         return
 
     log(f"发现 {len(new)} 个新活动，开始提取套餐链接")
-    send_mail(f"【DMIT抢购提醒】发现 {len(new)} 个新活动 {now_str()}", build_mail(new))
+    send_mail(f"【DMIT抢购提醒】发现 {len(new)} 个新活动 {now_str()}", build_mail(new, ctx))
     log(f"活动提醒邮件已发送：{len(new)} 个新活动")
+
+def main():
+    log("=== DMIT 活动巡查开始 ===")
+    with sync_playwright() as p:
+        browser = p.chromium.launch(
+            headless=True,
+            args=["--disable-blink-features=AutomationControlled"],
+        )
+        ctx = browser.new_context(user_agent=BROWSER_UA, locale="en-US",
+                                  viewport={"width": 1366, "height": 900})
+        ctx.add_init_script(STEALTH_JS)
+        try:
+            run(ctx)
+        finally:
+            browser.close()
 
 if __name__ == "__main__":
     main()
