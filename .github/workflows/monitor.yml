@@ -46,11 +46,12 @@ jobs:
           python3 -m pip install --quiet playwright
           python3 -m playwright install --with-deps chromium
 
-      - name: 运行巡查脚本
+      - name: 运行巡查脚本（xvfb 有头模式，绕过 Cloudflare）
         env:
+          HEADLESS: '0'
           SMTP_HOST: ${{ secrets.SMTP_HOST }}
           SMTP_PORT: ${{ secrets.SMTP_PORT }}
           SENDER: ${{ secrets.SENDER }}
           RECEIVER: ${{ secrets.RECEIVER }}
           AUTHCODE: ${{ secrets.AUTHCODE }}
-        run: python3 monitor.py
+        run: xvfb-run -a python3 monitor.py
