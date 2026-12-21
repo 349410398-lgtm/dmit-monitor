@@ -11,10 +11,14 @@ concurrency:
   group: dmit-monitor
   cancel-in-progress: false
 
+env:
+  # 浏览器缓存目录，避免每次运行都重新下载 Chromium
+  PLAYWRIGHT_BROWSERS_PATH: ${{ github.workspace }}/.pw-browsers
+
 jobs:
   monitor:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - name: 检出仓库
         uses: actions/checkout@v4
@@ -30,7 +34,19 @@ jobs:
           restore-keys: |
             dmit-monitor-state-
 
-      - name: 运行巡查脚本（用系统自带 Python，仅标准库）
+      # 缓存 Playwright 的 Chromium，首次下载后复用
+      - name: 恢复浏览器缓存
+        uses: actions/cache@v4
+        with:
+          path: .pw-browsers
+          key: dmit-monitor-pw-chromium-v1
+
+      - name: 安装 Playwright 与 Chromium
+        run: |
+          python3 -m pip install --quiet playwright
+          python3 -m playwright install --with-deps chromium
+
+      - name: 运行巡查脚本
         env:
           SMTP_HOST: ${{ secrets.SMTP_HOST }}
           SMTP_PORT: ${{ secrets.SMTP_PORT }}
